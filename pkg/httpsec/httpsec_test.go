@@ -96,6 +96,34 @@ func TestParseOrigins(t *testing.T) {
 	}
 }
 
+func TestOriginMatcher_Match(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		spec    string
+		allowed []string
+		denied  []string
+	}{
+		"literal":  {"https://app.example.com", []string{"https://app.example.com"}, []string{"https://app.example.com.evil.test", "https://other.example.com", ""}},
+		"pattern":  {`~^https://[a-z]+\.example\.com$`, []string{"https://dev.example.com"}, []string{"https://dev.example.org"}},
+		"mixed":    {`https://app.example.com,~^https://[a-z]+\.dev\.example\.com$`, []string{"https://app.example.com", "https://x.dev.example.com"}, []string{"https://evil.example.com"}},
+		"wildcard": {"*", []string{"https://anything.example"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			matcher, err := ParseOrigins(tc.spec)
+			require.NoError(t, err)
+			for _, origin := range tc.allowed {
+				assert.True(t, matcher.Match(origin), origin)
+			}
+			for _, origin := range tc.denied {
+				assert.False(t, matcher.Match(origin), origin)
+			}
+		})
+	}
+}
+
 func TestPackageDoesNotDependOnEcho(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-test", ".")
 	output, err := cmd.Output()

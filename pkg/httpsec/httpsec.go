@@ -72,6 +72,11 @@ func (m *OriginMatcher) HasPatterns() bool {
 	return len(m.patterns) > 0
 }
 
+// Match reports whether origin is allowed by a literal or a pattern.
+func (m *OriginMatcher) Match(origin string) bool {
+	return slices.Contains(m.literals, "*") || slices.Contains(m.literals, origin) || m.MatchPattern(origin)
+}
+
 // MatchPattern reports whether origin matches a configured regular expression.
 func (m *OriginMatcher) MatchPattern(origin string) bool {
 	for _, pattern := range m.patterns {

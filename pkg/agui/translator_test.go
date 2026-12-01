@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -382,4 +383,54 @@ func TestTranslator_UnnamedToolCallIsValid(t *testing.T) {
 			require.NoError(t, out.Validate(), out.Type())
 		}
 	}
+}
+
+// An interrupt ends everything the run started but leaves the paused call
+// without a result; the resumed run sends only that result.
+func TestTranslator_InterruptAndResume(t *testing.T) {
+	t.Parallel()
+
+	call := tools.ToolCall{ID: "call-1", Function: tools.FunctionCall{Name: "lookup", Arguments: `{"city":"Paris"}`}}
+	tr := newTranslator("session", "thread", "run-1")
+	var out []events.Event
+	for _, event := range []runtime.Event{
+		runtime.StreamStarted("session", "root"),
+		runtime.AgentSwitching(true, "root", "helper"),
+		runtime.AgentChoice("helper", "session", "Let me check", "msg-1"),
+		runtime.ToolCallConfirmation(call, tools.Tool{Name: "lookup"}, "helper", nil),
+	} {
+		out = append(out, tr.translate(event)...)
+	}
+	assert.Equal(t, []string{"call-1"}, tr.pending())
+	out = append(out, tr.interrupt(types.Interrupt{ID: "interrupt-1", Reason: "tool_call", ToolCallID: "call-1"})...)
+	require.NoError(t, events.ValidateSequence(out))
+	assert.Nil(t, tr.translate(runtime.AgentChoice("helper", "session", "late", "msg-2")))
+
+	var kinds []events.EventType
+	for _, event := range out {
+		kinds = append(kinds, event.Type())
+	}
+	assert.Equal(t, []events.EventType{
+		events.EventTypeRunStarted,
+		events.EventTypeStepStarted,
+		events.EventTypeTextMessageStart, events.EventTypeTextMessageContent, events.EventTypeTextMessageEnd,
+		events.EventTypeToolCallStart, events.EventTypeToolCallArgs, events.EventTypeToolCallEnd,
+		events.EventTypeStepFinished,
+		events.EventTypeRunFinished,
+	}, kinds)
+	finished := out[len(out)-1].(*events.RunFinishedEvent)
+	require.NotNil(t, finished.Outcome)
+	assert.Equal(t, events.RunFinishedOutcomeTypeInterrupt, finished.Outcome.Type)
+
+	resumed := newResumeTranslator("session", "thread", "run-2", tr.pending())
+	got := translateAll(t, resumed,
+		runtime.ToolCall(call, tools.Tool{Name: "lookup"}, "helper"),
+		runtime.ToolCallResponse("call-1", tools.Tool{Name: "lookup"}, tools.ResultSuccess("sunny"), "sunny", "helper"),
+		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
+	)
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-2 threadId=thread",
+		"TOOL_CALL_RESULT content=sunny messageId=call-1-result role=tool toolCallId=call-1",
+		"RUN_FINISHED runId=run-2 threadId=thread",
+	}, got)
 }

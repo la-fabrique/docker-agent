@@ -7,9 +7,11 @@ import (
 	"uuid"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 // customEventPrefix namespaces the runtime events forwarded as AG-UI CUSTOM.
@@ -94,6 +96,28 @@ func newTranslator(sessionID, threadID, runID string) *translator {
 	return &translator{sessionID: sessionID, threadID: threadID, runID: runID, toolCalls: make(map[string]toolCallState)}
 }
 
+// newResumeTranslator continues a run paused on an interrupt. Its pending
+// tool calls were streamed by the interrupted run: only their results follow.
+func newResumeTranslator(sessionID, threadID, runID string, pending []string) *translator {
+	t := newTranslator(sessionID, threadID, runID)
+	for _, id := range pending {
+		t.toolCalls[id] = toolCallEnded
+		t.callIDs = append(t.callIDs, id)
+	}
+	return t
+}
+
+// pending returns the tool calls that have no result yet.
+func (t *translator) pending() []string {
+	var out []string
+	for _, id := range t.callIDs {
+		if t.toolCalls[id] != toolCallAnswered {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // terminated reports whether RUN_FINISHED or RUN_ERROR was produced.
 func (t *translator) terminated() bool { return t.done }
 
@@ -165,17 +189,11 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		}
 
 	case *runtime.ToolCallEvent:
-		id := e.ToolCall.ID
-		if id == "" {
-			break
-		}
-		if _, known := t.toolCalls[id]; !known {
-			out = t.startToolCall(out, id, e.ToolCall.Function.Name)
-			if args := e.ToolCall.Function.Arguments; args != "" {
-				out = append(out, events.NewToolCallArgsEvent(id, args))
-			}
-		}
-		out = t.endToolCall(out, id)
+		out = t.dispatchToolCall(e.ToolCall)
+
+	case *runtime.ToolCallConfirmationEvent:
+		// The call that asks for approval is the one the client sees.
+		out = t.dispatchToolCall(e.ToolCall)
 
 	case *runtime.ToolCallsRetractedEvent:
 		// A client counts a call without a result as pending.
@@ -279,6 +297,17 @@ func (t *translator) finish() []events.Event {
 	return append(out, events.NewRunFinishedEvent(t.threadID, t.runID))
 }
 
+// interrupt ends the run paused on in. Its pending tool calls are ended but
+// get no result: the resumed run sends them.
+func (t *translator) interrupt(in types.Interrupt) []events.Event {
+	out := t.closeAll(t.start(nil))
+	if t.lastError != nil {
+		out = append(out, events.NewCustomEvent(customEventPrefix+t.lastError.Type, events.WithValue(t.lastError)))
+	}
+	t.done = true
+	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, events.WithInterruptOutcome([]types.Interrupt{in})))
+}
+
 func (t *translator) fail(message, code string) []events.Event {
 	out := t.closeAll(t.start(nil))
 	t.done = true
@@ -339,6 +368,22 @@ func (t *translator) startToolCall(out []events.Event, id, name string) []events
 	return append(out, events.NewToolCallStartEvent(id, cmp.Or(name, "tool")))
 }
 
+// dispatchToolCall streams a call the model may not have streamed, and ends it.
+func (t *translator) dispatchToolCall(call tools.ToolCall) []events.Event {
+	id := call.ID
+	if id == "" {
+		return nil
+	}
+	var out []events.Event
+	if _, known := t.toolCalls[id]; !known {
+		out = t.startToolCall(out, id, call.Function.Name)
+		if args := call.Function.Arguments; args != "" {
+			out = append(out, events.NewToolCallArgsEvent(id, args))
+		}
+	}
+	return t.endToolCall(out, id)
+}
+
 func (t *translator) endToolCall(out []events.Event, id string) []events.Event {
 	if t.toolCalls[id] != toolCallOpen {
 		return out
@@ -349,7 +394,8 @@ func (t *translator) endToolCall(out []events.Event, id string) []events.Event {
 
 // answerToolCall ends the call and gives it its only result.
 func (t *translator) answerToolCall(out []events.Event, id, content string) []events.Event {
-	out = t.endToolCall(out, id)
+	// A resumed run may begin with the result of its paused call.
+	out = t.endToolCall(t.start(out), id)
 	if t.toolCalls[id] != toolCallEnded {
 		return out
 	}

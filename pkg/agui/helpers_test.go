@@ -22,6 +22,7 @@ import (
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/servesafety"
@@ -59,6 +60,8 @@ type scriptedProvider struct {
 	calls   [][]chat.Message
 	// offered are the tool names each call received.
 	offered [][]string
+	// caps are the declared input capabilities; nil means text only.
+	caps *latest.CapabilitiesConfig
 }
 
 func script(streams ...[]chat.MessageStreamResponse) *scriptedProvider {
@@ -88,8 +91,10 @@ func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, message
 	return &mockStream{responses: next}, nil
 }
 
-func (p *scriptedProvider) BaseConfig() base.Config { return base.Config{} }
-func (p *scriptedProvider) MaxTokens() int          { return 0 }
+func (p *scriptedProvider) BaseConfig() base.Config {
+	return base.Config{ModelConfig: latest.ModelConfig{Capabilities: p.caps}}
+}
+func (p *scriptedProvider) MaxTokens() int { return 0 }
 
 func (p *scriptedProvider) setErr(err error) {
 	p.mu.Lock()

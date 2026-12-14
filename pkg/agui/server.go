@@ -410,6 +410,7 @@ func (s *server) handleRun(c echo.Context) error {
 		sess.ExtraToolSets = []tools.ToolSet{&stateToolSet{state: state, sess: sess}}
 	}
 	gate := &pauseGate{sessionID: sess.ID}
+	appContext := newRunContext(in.context)
 	opts := []runtime.Opt{
 		runtime.WithCurrentAgent(s.runAgent(answered)),
 		runtime.WithModelsDevFallback(embedded.Snapshot),
@@ -419,6 +420,7 @@ func (s *server) handleRun(c echo.Context) error {
 		// Background agents' requests are declined by the runtime, which tells the model why.
 		runtime.WithForegroundElicitationOnly(),
 		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
+		runtime.WithMessageTransform("ag-ui-context", appContext.transform(sess.ID)),
 	}
 	if state != nil {
 		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))
@@ -434,22 +436,25 @@ func (s *server) handleRun(c echo.Context) error {
 
 	owned = false
 	run := s.startRun(ctx, rt, sess, release)
-	run.gate, run.state = gate, state
+	run.gate, run.state, run.context = gate, state, appContext
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	if abandoning {
 		s.approvals.dropAbandoned(in.threadID, in.resume)
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
-	s.withState(tr, run.state, in)
+	s.withInput(tr, run.state, in)
 	s.trackCalls(ctx, tr, sess, in.callIDs)
 	tr.stored(answered)
 	s.stream(c, run, tr, in)
 	return nil
 }
 
-// withState gives tr the run's shared state to stream, or warns that the
-// server ignores the state the client sent.
-func (s *server) withState(tr *translator, state *sharedState, in *runInput) {
+// withInput gives tr the warnings about the input and the run's shared state
+// to stream, or warns that the server ignores the state the client sent.
+func (s *server) withInput(tr *translator, state *sharedState, in *runInput) {
+	for _, w := range in.warnings {
+		tr.warn(w)
+	}
 	tr.state = state
 	if !s.sharedState && !jsonpatch.IsEmpty(in.state) {
 		tr.warn(stateDisabledWarning)
@@ -562,13 +567,16 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	if run.state != nil {
 		dropped = run.state.reset(in.state, in.stateUnset)
 	}
+	if run.context != nil {
+		run.context.set(in.context)
+	}
 	resumed := ""
 	if run.approval != nil {
 		run.rt.Resume(ctx, req)
 		resumed = run.approval.toolCallID
 	}
 	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
-	s.withState(tr, run.state, in)
+	s.withInput(tr, run.state, in)
 	if dropped > 0 {
 		tr.warn(fmt.Sprintf(stateDroppedWarning, dropped))
 	}
@@ -1094,7 +1102,7 @@ func deliver(ctx context.Context, w sseStream, tr *translator, ev events.Event) 
 // run with nothing else to do.
 func (s *server) writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
 	tr := newAbandonTranslator(sessionID, in.threadID, in.runID, pending)
-	s.withState(tr, nil, in)
+	s.withInput(tr, nil, in)
 	writeStream(c, in, append(tr.start(nil), tr.finish()...))
 }
 

@@ -7,13 +7,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/docker/docker-agent/pkg/servesafety"
 )
 
 // Not parallel: otelhttp reads the global tracer provider.
@@ -23,9 +24,8 @@ func TestRouteHandler_ServerSpanFollowsHTTPSemconv(t *testing.T) {
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
 	t.Cleanup(func() { otel.SetTracerProvider(previous) })
 
-	handler, err := routeHandler(RunOptions{}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, func(c echo.Context) error {
-		return c.NoContent(http.StatusNoContent)
-	})
+	srv := newServer(singleAgentTeam(script()), "root", sqliteStore(t), servesafety.Resolved{}, testWorkspaceRoot)
+	handler, err := srv.handler(RunOptions{}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 
 	serve := func(method, path string) sdktrace.ReadOnlySpan {
